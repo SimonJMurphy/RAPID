@@ -72,4 +72,4 @@ The data have the following units.
 
 ## Citation
 
-If you use RAPID or the synthetic populations, please cite the associated publication once it is available. Citation details, DOI, and data-release links will be added here after publication.
+If you use RAPID or the synthetic populations, please cite the associated publication: [Murphy, S.J. et al. (2026) MNRAS 550, 1237](https://scixplorer.org/#abs/2026MNRAS.550g1237M) (SciX / ADS link).
