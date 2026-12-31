@@ -3,10 +3,13 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import TextBox, Button, CheckButtons, RadioButtons
 from matplotlib import rcParams
 import scipy as sp
-from scipy.optimize import fsolve
 from matplotlib import patheffects as pe
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 import corner
 
+## Prefer trapezoid (numpy >= 2.0) or fall back to trapz on older versions.
+np_trapezoid = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 
 rcParams["xtick.direction"] = "in"
 rcParams["ytick.direction"] = "in"
@@ -261,8 +264,8 @@ class InteractiveHRD:
         sigma_x = np.where(x >= x0, ex_p, ex_m)[None, :]
         sigma_y = np.where(y >= y0, ey_p, ey_m)[:, None]
         
-        dist = (dx/sigma_x)**2 + (dy/sigma_y)**2
-        W = self.compute_weights(dist, max_distance)
+        dist = np.sqrt((dx/sigma_x)**2 + (dy/sigma_y)**2)
+        W = self.compute_weights(dist, max_distance) 
 
         extent = [x_min, x_max, y_min, y_max]
 
@@ -283,19 +286,18 @@ class InteractiveHRD:
 
         self.fig.canvas.draw_idle()
 
-    def compute_weights(self, distance, max_distance=10):
-        D2 = np.maximum(distance, 1e-12) # avoid blowups
-        max_d2 = max_distance**2
+    def compute_weights(self, distance, max_distance=3):
+        D = np.maximum(distance, 1e-12) # avoid blowups
     
-        W = np.full_like(D2, np.nan)
-        mask = D2 <= max_d2
+        W = np.full_like(D, np.nan)
+        mask = D <= max_distance
     
         if self.current_weight_func == "Inverse square":
-            W[mask] = 0.25 / (D2[mask])**2
-            inner = mask & (D2 <= 0.25)
+            W[mask] = 0.25 / (D[mask])**2
+            inner = mask & (D <= 0.25)
             W[inner] = 1.0
         else: # mahalanobis exponential
-            W[mask] = np.exp(-0.5 * (D2[mask])**2)
+            W[mask] = np.exp(-0.5 * (D[mask])**2)
     
         return W
     # -----------------------------
@@ -546,7 +548,7 @@ class InteractiveHRD:
         sy = np.where(dy >= 0, ey_p, ey_m)
     
         dist = np.sqrt((dx/sx)**2 + (dy/sy)**2)
-        weights = self.compute_weights(dist, max_distance=10)
+        weights = self.compute_weights(dist, max_distance=3)
         self.data['dist'] = dist
         self.data['weight'] = weights
         weights_mask = np.isfinite(weights)
@@ -560,66 +562,102 @@ class InteractiveHRD:
         self.hist_axes["m"].set_ybound(lower=0) # This has to occur after `draw_idle`
         self.hist_axes["Myr"].set_ybound(lower=0)
 
-    def _draw_hist(self, label, weights):
-        # define a list of x-values that we will evaluate our KDE at
-        # we use the full df rather than the points within 3 sigma because we want to minimise edge effects on the KDE
+    def kde_mode_hpd(self, x, weights, data_eval_points=None, bw_method=None, hpd_mass=0.682):
+        """Returns (mode, hpd_lower, hpd_upper, band_mask, eval_points, pdf)."""
+        # finite mask
+        valid_mask = np.isfinite(x) & np.isfinite(weights) & (weights > 0)
+        x, weights = x[valid_mask], weights[valid_mask]
+
+        if data_eval_points is None:
+            data_eval_points = np.linspace(x.min(), x.max(), 256)
+
+        # Fit weighted KDE; mode = argmax of smooth density on the eval grid
+        kde = sp.stats.gaussian_kde(x, weights=weights, bw_method=bw_method)
+        pdf = kde.pdf(data_eval_points)
+        mode_idx = int(np.argmax(pdf))
+        mode = data_eval_points[mode_idx]
+
+        # Normalise to a true probability density (if the eval grid is limited, like 90% P_rot range)
+        area = np_trapezoid(pdf, data_eval_points)
+        if area <= 0 or not np.isfinite(area):
+            band_mask = np.zeros(len(data_eval_points))
+            band_mask[mode_idx] = True
+            return mode, mode, mode, band_mask, data_eval_points, pdf
+        p = pdf / area
+
+        # Sort grid points by descending density and accumulate probability mass.
+        # The threshold is the density of the last point added before the running
+        # total reaches hpd_mass
+        order = np.argsort(p)[::-1]
+        dx = np.gradient(data_eval_points)  # grid spacing
+        cumulative = np.cumsum(p[order] * dx[order])
+        k = int(np.searchsorted(cumulative, hpd_mass))
+        threshold = p[order[k]]
+        mask = p >= threshold
+
+        # index of the first and the last True values
+        masked_idx = np.where(mask)[0]
+        left_idx, right_idx = masked_idx[0], masked_idx[-1]
+        band_mask = np.zeros(len(data_eval_points), dtype=bool)
+        band_mask[left_idx:right_idx + 1] = True
+        return mode, float(data_eval_points[left_idx]), float(data_eval_points[right_idx]), \
+               band_mask, data_eval_points, pdf
+
+    def kde_sigma_band(self, label, weights, eval_points=None):
+        """Compute KDE, center estimate, and uncertainty band for a histogram panel.
+
+        Returns (data_col, eval_points, pdf, center, sig_lower, sig_upper, up_unc, low_unc, band_mask).
+        Mass uses median + equal-tailed 16-84% interval; all other columns use mode + HPD 68.2%.
+        """
+        # finite mask
         weights_mask = np.isfinite(weights)
-        
         data_col = self.data[label].values[weights_mask]
-        
-        # calculate a KDE using all points within 3 sigma of the target
-        # ACTUALLY USE ALL THE DATA, CHECK THIS TO MAKE SURE IT'S OK
+        w_sub = weights[weights_mask]
+        valid_mask = np.isfinite(data_col) & np.isfinite(w_sub) & (w_sub > 0)
+        data_col = data_col[valid_mask]
+        w_sub = w_sub[valid_mask]
+
         if label == 'm':
-            data_eval_points = np.linspace(data_col.min(), data_col.max(), 132)
-            data_col_kde_sig3 = sp.stats.gaussian_kde(data_col, weights=weights[weights_mask], bw_method=self.mass_hist_bw)
-            self.mass_hist_bw =  data_col_kde_sig3.factor
+            data_eval_points = eval_points if eval_points is not None else \
+                np.linspace(data_col.min(), data_col.max(), 132)
+            # Fit KDE and sync the bandwidth back to the UI text box
+            kde = sp.stats.gaussian_kde(data_col, weights=w_sub, bw_method=self.mass_hist_bw)
+            self.mass_hist_bw = kde.factor
             self.bw_box.set_val(np.round(self.mass_hist_bw, 2))
-        else:
-            data_eval_points = np.arange(data_col.min(), data_col.max(), 3)
-            data_col_kde_sig3 = sp.stats.gaussian_kde(data_col, weights=weights[weights_mask])
-        data_col_y_kde_sig3 = data_col_kde_sig3.pdf(data_eval_points)
-        
-        # Define a function to find the root of (CDF - 0.5)
-        # The CDF is obtained by integrating the PDF
-        def cdf_minus_half_sig3(x):
-            return data_col_kde_sig3.integrate_box_1d(-np.inf, x) - 0.5
-        
-        # Find the median using fsolve (numerical root-finding)
-        # Provide an initial guess for the median (e.g., the sample median)
-        data_col_median_kde_sig3 = fsolve(cdf_minus_half_sig3, data_eval_points[np.argmax(data_col_y_kde_sig3)])[0]
-        
-        # Estimate uncertainty
-        def cdf_percentiles_lower_sig(x):
-            return data_col_kde_sig3.integrate_box_1d(-np.inf, x) - 0.5 + 0.341 # the 0.341 gets the percentile corresponding to 1 sigma
-        def cdf_percentiles_upper_sig(x):
-            return data_col_kde_sig3.integrate_box_1d(-np.inf, x) - 0.5 - 0.341
-        
-        sig_lower = fsolve(cdf_percentiles_lower_sig, data_eval_points[np.argmax(data_col_y_kde_sig3)])[0]
-        sig_upper = fsolve(cdf_percentiles_upper_sig, data_eval_points[np.argmax(data_col_y_kde_sig3)])[0]
-        
-        up_unc_mass = np.round(sig_upper-data_col_median_kde_sig3,2)
-        low_unc_mass = np.round(data_col_median_kde_sig3-sig_lower,2)
-        
-        mass_inds = np.where((sig_lower<data_eval_points) & (data_eval_points<sig_upper))[0]
+            pdf = kde.pdf(data_eval_points)
+            # Median and equal-tailed 1-sigma interval (16th/84th percentile)
+            sig_lower, center, sig_upper = corner.quantile(data_col, [0.16, 0.5, 0.84], weights=w_sub)
+            band_mask = (data_eval_points >= sig_lower) & (data_eval_points <= sig_upper)
+            return data_col, data_eval_points, pdf, center, sig_lower, sig_upper, \
+                    np.round(sig_upper - center, 2), np.round(center - sig_lower, 2), band_mask
+
+        # Age (Myr)  mode + HPD 68.2%
+        # 3 Myr step 
+        data_eval_points = eval_points if eval_points is not None else \
+            np.arange(data_col.min(), data_col.max(), 3)
+        mode, sig_lower, sig_upper, band_mask, data_eval_points, pdf = self.kde_mode_hpd(
+            data_col, w_sub, data_eval_points=data_eval_points)
+        return data_col, data_eval_points, pdf, mode, sig_lower, sig_upper, \
+                    np.round(sig_upper - mode, 2), np.round(mode - sig_lower, 2), band_mask
+
+    def _draw_hist(self, label, weights):
+        ## KDE grid and uncertainty band
+        data_col, data_eval_points, pdf, center, sig_lower, sig_upper, up_unc, low_unc, band_mask = self.kde_sigma_band(label, weights)
 
         if self.hist_artists[label] is None:
-            (artist,) = self.hist_axes[label].plot(data_eval_points, data_col_y_kde_sig3)
+            (artist,) = self.hist_axes[label].plot(data_eval_points, pdf)
             self.hist_artists[label] = artist
         else:
-            self.hist_artists[label].set_data(data_eval_points, data_col_y_kde_sig3)
+            self.hist_artists[label].set_data(data_eval_points, pdf)
             self.hist_artists[label + "_fill"].remove()
             self.hist_artists[label + "_vline"].remove()
             self.hist_artists[label + "_text"].remove()
             
-        self.hist_artists[label + "_fill"] = self.hist_axes[label].fill_between(
-            data_eval_points[mass_inds],
-            data_col_y_kde_sig3[mass_inds],
-            y2=0, 
-            color='grey', 
-            alpha=0.2
-        )
+        self.hist_artists[label + "_fill"] = self.hist_axes[label].fill_between(data_eval_points, pdf, y2=0,
+            where=band_mask, interpolate=True, color='grey', alpha=0.2)
+
         self.hist_artists[label + "_vline"] = self.hist_axes[label].axvline(
-            data_col_median_kde_sig3,
+            center,
             c='k',
             ls='dashed',
             alpha=0.8
@@ -627,37 +665,53 @@ class InteractiveHRD:
 
         if label == "m":
             text = (
-                rf"$M = {data_col_median_kde_sig3:.2f}"
-                rf"^{{+{up_unc_mass:.2f}}}"
-                rf"_{{-{low_unc_mass:.2f}}}"
+                rf"$M = {center:.2f}"
+                rf"^{{+{up_unc:.2f}}}"
+                rf"_{{-{low_unc:.2f}}}"
                 r"\,\mathrm{M_{\odot}}$"
             )
         elif label == "Myr":
             ## Make the age plot to be max 5*sigma age
-            self.hist_axes[label].set_xlim(0, data_col_median_kde_sig3+5*up_unc_mass)
+            self.hist_axes[label].set_xlim(0, center+5*up_unc)
             text = (
-                rf"Age$= {data_col_median_kde_sig3:.0f}"
-                rf"^{{+{up_unc_mass:.0f}}}"
-                rf"_{{-{low_unc_mass:.0f}}}\,$"
+                rf"Age$= {center:.0f}"
+                rf"^{{+{up_unc:.0f}}}"
+                rf"_{{-{low_unc:.0f}}}\,$"
                 r"Myr"
             )            
         
-        text_x_position = data_col_median_kde_sig3 * 1.05 if label == 'm' else data_col_median_kde_sig3 * 1.3
+        self.hist_axes[label].relim()
+        self.hist_axes[label].autoscale_view()
+
+        text_x_position = center + 0.07 if label == 'm' else center + 100
         current_xlims = self.hist_axes[label].get_xlim()
-        if text_x_position+(current_xlims[1]-current_xlims[0])/2.5 > current_xlims[1]:
-            text_x_position = current_xlims[0] + 0.05 if label == 'm' else current_xlims[0] + 30
+        if label == 'm' and text_x_position + (current_xlims[1]-current_xlims[0])/2.5 > current_xlims[1]:
+            text_x_position = center - (current_xlims[1]-current_xlims[0])/2.5
+        elif label == 'Myr' and text_x_position + (current_xlims[1]-current_xlims[0])/2.5 > current_xlims[1]:
+            text_x_position = center - (current_xlims[1]-current_xlims[0])/2.5
 
         self.hist_artists[label + "_text"] = self.hist_axes[label].text(
             text_x_position,
-            0.9 * max(data_col_y_kde_sig3),
+            0.9 * max(pdf),
             text,
             fontsize='small',
             path_effects=[pe.withStroke(linewidth=5, foreground='white')]
         )
 
-        self.hist_axes[label].relim()
-        self.hist_axes[label].autoscale_view()
         
+
+    def corner_panel_bounds(self, x, weights, range_frac):
+        """
+        Match corner.core: a float in (0, 1] sets equal-tailed quantile bounds for the panel.
+        """
+        valid = np.isfinite(x) & np.isfinite(weights) & (weights > 0)
+        x = x[valid]
+        weights = weights[valid]
+        if len(x) == 0:
+            return [0.0, 1.0]
+        q = [0.5 - 0.5 * range_frac, 0.5 + 0.5 * range_frac]
+        return corner.quantile(x, q, weights=weights)
+
     def plot_corner(self, event=None):
         self.compute()
         labels_dict = {'m':'M', 'z':'Z', 'Myr':'Age', 'v_rot':r'V$_{\rm eq}$', 'sini':'sin i', 'P_rot':r'P$_{\rm rot}$', 
@@ -666,15 +720,12 @@ class InteractiveHRD:
 
         df = self.result.copy()
         weights = df.weight
+        w = weights.values
         all_corner_cols = ['m', 'z', 'Myr', 'v_rot', 'sini', 'P_rot', 'R_p',
             'R_eq', 'rho', self.teff_col, self.lum_col, 'new_Dnu', 'p1', 'p5',]
         selected_cols = [col for col in all_corner_cols if col in self.corner_cols]
-        samples = df[selected_cols].to_numpy()
-        ranges = list(np.ones(len(selected_cols)))
-        if "P_rot" in selected_cols:
-            ranges[selected_cols.index("P_rot")] = 0.90
-        labels = [labels_dict[col] for col in selected_cols]
-        self.corner_fig = corner.corner(samples, labels=labels, range=ranges, weights=weights.values, color='cornflowerblue', show_titles=False, quantiles=[0.16,0.5,0.84])
+        mode_cols = ['Myr', 'sini', 'P_rot']
+        selected_mode_cols = [col for col in mode_cols if col in self.corner_cols]
 
         ## title formatting
         title_fmts = np.repeat(".2f", len(selected_cols))
@@ -683,14 +734,83 @@ class InteractiveHRD:
             if col in fmt_overrides:
                 title_fmts[i] = fmt_overrides[col]
 
+        samples = df[selected_cols].to_numpy()
+        ranges = list(np.ones(len(selected_cols)))
+        if "P_rot" in selected_cols:
+            ranges[selected_cols.index("P_rot")] = 0.90
+        labels = [labels_dict[col] for col in selected_cols]
+        sigma_lw = 1.2
+        center_lw = 2.8
+        # corner_bins = 20
+        # bins_list = []
+        # for i, col in enumerate(selected_cols):
+        #     xcol = samples[:, i]
+        #     emin, emax = self.corner_panel_bounds(xcol, w, ranges[i])
+        #     # if col == 'Myr':
+        #     #     myr_bin =  max(1, int(round((emax - emin) / 50.0)))
+        #     #     bins_list.append(myr_bin)
+        #     # else:
+        #     bins_list.append(corner_bins)
+        self.corner_fig = corner.corner(samples, labels=labels, range=ranges, weights=weights.values,
+            color='cornflowerblue', show_titles=False, quantiles=[])
+
+        
+
         axes = np.array(self.corner_fig.axes).reshape((len(selected_cols), len(selected_cols)))
+        w_full = self.data['weight'].values
+        median_names = [labels_dict[c] for c in selected_cols if c not in selected_mode_cols]
+        mode_names = [labels_dict[c] for c in selected_mode_cols]
+
         for i, col in enumerate(selected_cols):
-            q16, q50, q84 = corner.quantile(samples[:, i], [0.16, 0.5, 0.84], weights=weights.values)
+            ax = axes[i, i]
+            x = samples[:, i]
+            if col in selected_mode_cols:
+                emin, emax = ax.get_xlim()
+                xg = np.linspace(emin, emax, 256)
+                in_range = (x >= emin) & (x <= emax)  ## mask to handle P_rot like cuts
+                center, sig_lower, sig_upper, _, _, _ = self.kde_mode_hpd(x[in_range], w[in_range], data_eval_points=xg)
+                color = 'indianred'
+            else:
+                valid = np.isfinite(x) & np.isfinite(w) & (w > 0)
+                x_valid = x[valid]
+                w_valid = w[valid]
+                if len(x_valid) == 0:
+                    center = 0.0
+                    sig_lower, sig_upper = 0.0, 0.0
+                else:
+                    q16, q50, q84 = corner.quantile(x_valid, [0.16, 0.5, 0.84], weights=w_valid)
+                    center = q50
+                    sig_lower, sig_upper = q16, q84
+                color = 'cornflowerblue'
+
+            ax.axvspan(sig_lower, sig_upper, facecolor=color, alpha=0.1, edgecolor='none', zorder=1)
+            ax.axvline(sig_lower, linestyle='--', color=color, linewidth=sigma_lw, zorder=5)
+            ax.axvline(sig_upper, linestyle='--', color=color, linewidth=sigma_lw, zorder=5)
+            ax.axvline(center, linestyle='--', color=color, linewidth=center_lw, zorder=6)
+            qm, qp = center - sig_lower, sig_upper - center
             fmt = title_fmts[i]
-            qm, qp = q50-q16, q84-q50
-            title = f"${q50:{fmt}}^{{+{qp:{fmt}}}}_{{-{qm:{fmt}}}}$"
-            axes[i, i].set_title(title)
-        self.corner_fig.savefig(self.corner_plot_name)
+            title = f"${center:{fmt}}^{{+{qp:{fmt}}}}_{{-{qm:{fmt}}}}$"
+            if col in selected_mode_cols:
+               ax.set_title(title, color=color)
+            else:
+                ax.set_title(title)
+
+        legend_handles = []
+        legend_labels = []
+        if median_names:
+            legend_handles.append(Line2D([0], [0], color='cornflowerblue', linestyle='--', linewidth=center_lw))
+            legend_labels.append("Median")
+            legend_handles.append(Patch(facecolor='cornflowerblue', edgecolor='none', alpha=0.5))
+            legend_labels.append("Central credible region")
+        if mode_names:
+            legend_handles.append(Line2D([0], [0], color='indianred', linestyle='--', linewidth=center_lw))
+            legend_labels.append("Mode")
+            legend_handles.append(Patch(facecolor='indianred', edgecolor='none', alpha=0.5))
+            legend_labels.append("HPD region")
+        if legend_handles:
+            self.corner_fig.legend(legend_handles, legend_labels, loc='upper right', 
+                                bbox_transform=self.corner_fig.transFigure, fontsize='large', frameon=True)
+        self.corner_fig.savefig(self.corner_plot_name, bbox_inches='tight')
 
     def make_submit(self, key):
         def submit(text):
